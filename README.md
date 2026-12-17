@@ -33,3 +33,11 @@ The output mesh is stored in a file name "mesh_final_cube.mesh". This file serve
 Refer to (Sadourny 1972, Nair et al. 2015) for an explanation on how to transform the continuity equation on the cubical domain.
 While in the file "mesh_final.mesh" it is saved the corresponding mesh in longitude-latitude coordinates.
 
+
+## Tests
+The tests run the whole procedure on a small synthetic DEM, so the GTOPO file is not needed (about 2 minutes):
+
+    pip install pytest
+    pytest
+
+They also run on GitHub Actions at every push.

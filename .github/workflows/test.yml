@@ -1,0 +1,22 @@
+name: tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: System libraries needed by gmsh
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1 libglu1-mesa libxcursor1 libxft2 libxinerama1
+      - run: pip install numpy scipy netCDF4 matplotlib gmsh meshio pytest
+      - run: pytest -v
