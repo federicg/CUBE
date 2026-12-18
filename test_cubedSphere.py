@@ -91,3 +91,47 @@ def test_projection_round_trip(run, face, lon0, lat0):
     np.testing.assert_allclose(lat_back, lat)
     np.testing.assert_allclose((lon_back - lon + 180) % 360, 180)
     np.testing.assert_allclose(script["Global2Local"](X, Y, Z, face), [x, y])
+
+
+def face_mesh(script, face, n=8, half=0.6):
+    """Structured triangle mesh of part of one cube face (avoiding x=y=0)."""
+    s = np.linspace(-half, half, n) + 0.013
+    x, y = (v.ravel() for v in np.meshgrid(s, s))
+    nodes = np.column_stack(script["Local2Global"](x, y, face))
+    ij = np.arange(n * n).reshape(n, n)
+    a, b, c, d = ij[:-1, :-1], ij[:-1, 1:], ij[1:, :-1], ij[1:, 1:]
+    tri = np.vstack([np.column_stack([a.ravel(), b.ravel(), d.ravel()]),
+                     np.column_stack([a.ravel(), d.ravel(), c.ravel()])])
+    return nodes, tri
+
+
+@pytest.mark.parametrize("face", range(6))
+def test_estimator_vanishes_for_linear_topography(run, face):
+    """z = c1 x + c2 y on a cube face is reproduced exactly by P1 elements,
+    so the estimated H1-seminorm error must vanish. The exact gradient is
+    computed independently, by finite differences in latitude/longitude."""
+    script, _, _ = run
+    R, c = np.sqrt(3.0), np.array([0.7, -0.4])
+
+    def z(lat, lon):
+        x, y = script["Sphere2Cube"](
+            np.atleast_1d(lon), np.atleast_1d(lat), None, None, face)
+        return c[0] * x + c[1] * y
+
+    h = 1e-5  # degrees
+
+    def d_lat(pts, method=None):
+        lat, lon = pts
+        dz = (z(lat + h, lon) - z(lat - h, lon)) / np.radians(2 * h)
+        return dz / R
+
+    def d_lon(pts, method=None):
+        lat, lon = pts
+        dz = (z(lat, lon + h) - z(lat, lon - h)) / np.radians(2 * h)
+        return dz / (R * np.cos(np.radians(lat)))
+
+    nodes, tri = face_mesh(script, face)
+    eta = script["compute_H1_seminorm_error"](
+        nodes, tri, lambda pts, method=None: z(*pts), d_lat, d_lon,
+        [-180, 180])
+    assert eta < 1e-6

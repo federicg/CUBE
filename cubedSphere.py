@@ -158,7 +158,7 @@ def localBasis2Spherical(x, y, lon_crop_extent, idFace, a=1):
     R = a * np.sqrt(3.0)
 
     if idFace == 0 or idFace == 1 or idFace == 2 or idFace == 3:
-        lx = -(a / (a**2 + x**2))
+        lx = a / (a**2 + x**2)
         ly = lx * 0
         tx = -(
             (R * x * y)
@@ -172,8 +172,8 @@ def localBasis2Spherical(x, y, lon_crop_extent, idFace, a=1):
         ) / (R * np.sqrt(a**2 + x**2 + y**2))
 
     elif idFace == 4:
-        lx = y / (x**2 + y**2)
-        ly = -(x / (x**2 + y**2))
+        lx = -(y / (x**2 + y**2))
+        ly = x / (x**2 + y**2)
         tx = -(
             (a * R * x)
             / (
@@ -190,8 +190,8 @@ def localBasis2Spherical(x, y, lon_crop_extent, idFace, a=1):
         )
 
     elif idFace == 5:
-        lx = -(y / (x**2 + y**2))
-        ly = x / (x**2 + y**2)
+        lx = y / (x**2 + y**2)
+        ly = -(x / (x**2 + y**2))
         tx = (a * R * x) / (
             np.sqrt((R**2 * (x**2 + y**2)) / (a**2 + x**2 + y**2))
             * (a**2 + x**2 + y**2) ** (3.0 / 2.0)
@@ -208,7 +208,8 @@ def localBasis2Spherical(x, y, lon_crop_extent, idFace, a=1):
     [X, Y, Z] = Local2Global(x, y, idFace)
     [t, l] = XYZ2LonLat(X, Y, Z, lon_crop_extent)
 
-    A = np.array([[R * lx * np.cos(t), R * tx], [R * ly * np.cos(t), R * ty]])
+    cos_t = np.cos(np.radians(t))
+    A = np.array([[R * lx * cos_t, R * tx], [R * ly * cos_t, R * ty]])
 
     return [A, lx, ly, tx, ty]
 
@@ -236,7 +237,7 @@ def computeParDer(xx_1, xx_2, xx_3, z_node_triangle, iCubeFace):
     return np.array([a1, a2])
 
 
-def compute_H1_seminorm_error(
+def element_errors(
     nodes,
     triangles,
     oro_interp,
@@ -245,6 +246,8 @@ def compute_H1_seminorm_error(
     lon_crop_extent,
     a=1,
 ):
+    """Per-triangle H1-seminorm error of the P1 interpolant of the orography,
+    and the triangle areas on the cube."""
 
     xyz = nodes[triangles]
 
@@ -253,9 +256,6 @@ def compute_H1_seminorm_error(
     )
 
     z_node = oro_interp((lat_interp_node, lon_interp_node), method="linear")
-
-    eta_k = 0
-
     z_node = z_node[triangles]
 
     xyz_middle = (xyz[:, 0, :] + xyz[:, 1, :] + xyz[:, 2, :]) / 3.0
@@ -269,8 +269,8 @@ def compute_H1_seminorm_error(
         (lat_interp_middle, lon_interp_middle), method="nearest"
     )
 
-    N_elements = xyz.shape[0]
-    sf = np.zeros(len(nodes)) + 1e4
+    eta = np.zeros(xyz.shape[0])
+    measure = np.zeros(xyz.shape[0])
 
     iCubeFace = -1
     for iTri in range(xyz.shape[0]):
@@ -324,7 +324,10 @@ def compute_H1_seminorm_error(
         measure_tri = 0.5 * np.linalg.norm(np.cross(xx_2 - xx_1, xx_3 - xx_1))
 
         [Localx, Localy] = Global2Local(
-            xyz_middle[0, 0], xyz_middle[0, 1], xyz_middle[0, 2], iCubeFace
+            xyz_middle[iTri, 0],
+            xyz_middle[iTri, 1],
+            xyz_middle[iTri, 2],
+            iCubeFace,
         )
         [g_sqrt, ginv] = inverse_metric_tensor(Localx, Localy)
 
@@ -338,27 +341,42 @@ def compute_H1_seminorm_error(
             xxl_1, xxl_2, xxl_3, z_node_triangle, iCubeFace
         )
 
-        left_contr = (
-            ginv
-            @ (
-                np.array(
-                    [
-                        d_z_lon_middle[iTri] * lx + d_z_lat_middle[iTri] * tx,
-                        d_z_lon_middle[iTri] * ly + d_z_lat_middle[iTri] * ty,
-                    ]
-                )
-            )
-            @ A
-        )
+        # covariant (x, y) components of the exact gradient, from its
+        # physical (longitude, latitude) components
+        exact_cov = A @ np.array([d_z_lon_middle[iTri], d_z_lat_middle[iTri]])
+
+        left_contr = ginv @ exact_cov @ A
         right_contr = ginv @ vec_par_der_xy @ A
 
-        eta_k += np.sqrt(
+        eta[iTri] = np.sqrt(
             np.linalg.norm(left_contr - right_contr) ** 2
             * measure_tri
             * g_sqrt
         )
+        measure[iTri] = measure_tri
 
-    return eta_k
+    return [eta, measure]
+
+
+def compute_H1_seminorm_error(
+    nodes,
+    triangles,
+    oro_interp,
+    d_z_lat_interp,
+    d_z_lon_interp,
+    lon_crop_extent,
+    a=1,
+):
+    eta, _ = element_errors(
+        nodes,
+        triangles,
+        oro_interp,
+        d_z_lat_interp,
+        d_z_lon_interp,
+        lon_crop_extent,
+        a,
+    )
+    return np.sum(eta)
 
 
 def compute_size_field(
@@ -373,121 +391,24 @@ def compute_size_field(
     tau=0.001,
     a=1,
 ):
-
-    xyz = nodes[triangles]
-
-    lat_interp_node, lon_interp_node = XYZ2LonLat(
-        nodes[:, 0], nodes[:, 1], nodes[:, 2], lon_crop_extent
+    eta, measure = element_errors(
+        nodes,
+        triangles,
+        oro_interp,
+        d_z_lat_interp,
+        d_z_lon_interp,
+        lon_crop_extent,
+        a,
     )
 
-    z_node = oro_interp((lat_interp_node, lon_interp_node), method="linear")
-    z_node = z_node[triangles]
-
-    eta_k_err = 0
-
-    xyz_middle = (xyz[:, 0, :] + xyz[:, 1, :] + xyz[:, 2, :]) / 3.0
-    lat_interp_middle, lon_interp_middle = XYZ2LonLat(
-        xyz_middle[:, 0], xyz_middle[:, 1], xyz_middle[:, 2], lon_crop_extent
-    )
-    d_z_lat_middle = d_z_lat_interp(
-        (lat_interp_middle, lon_interp_middle), method="nearest"
-    )
-    d_z_lon_middle = d_z_lon_interp(
-        (lat_interp_middle, lon_interp_middle), method="nearest"
-    )
-
-    N_elements = xyz.shape[0]
+    N_elements = len(triangles)
     sf = np.zeros(len(nodes)) + 1e4
 
-    iCubeFace = -1
-    for iTri in range(xyz.shape[0]):
-        xyz_triangle = xyz[iTri]
-        z_node_triangle = z_node[iTri]
-
-        xx_1 = xyz_triangle[0, :]
-        xx_2 = xyz_triangle[1, :]
-        xx_3 = xyz_triangle[2, :]
-
-        if (
-            np.allclose(xx_1[0], a)
-            and np.allclose(xx_2[0], a)
-            and np.allclose(xx_3[0], a)
-        ):
-            iCubeFace = 0
-        elif (
-            np.allclose(xx_1[1], a)
-            and np.allclose(xx_2[1], a)
-            and np.allclose(xx_3[1], a)
-        ):
-            iCubeFace = 1
-        elif (
-            np.allclose(xx_1[0], -a)
-            and np.allclose(xx_2[0], -a)
-            and np.allclose(xx_3[0], -a)
-        ):
-            iCubeFace = 2
-        elif (
-            np.allclose(xx_1[1], -a)
-            and np.allclose(xx_2[1], -a)
-            and np.allclose(xx_3[1], -a)
-        ):
-            iCubeFace = 3
-        elif (
-            np.allclose(xx_1[2], a)
-            and np.allclose(xx_2[2], a)
-            and np.allclose(xx_3[2], a)
-        ):
-            iCubeFace = 4
-        elif (
-            np.allclose(xx_1[2], -a)
-            and np.allclose(xx_2[2], -a)
-            and np.allclose(xx_3[2], -a)
-        ):
-            iCubeFace = 5
-        else:
-            print("Not recognized cube-face Id, STOP!")
-            sys.exit()
-
-        measure_tri = 0.5 * np.linalg.norm(np.cross(xx_2 - xx_1, xx_3 - xx_1))
-
-        [Localx, Localy] = Global2Local(
-            xyz_middle[0, 0], xyz_middle[0, 1], xyz_middle[0, 2], iCubeFace
-        )
-        [g_sqrt, ginv] = inverse_metric_tensor(Localx, Localy)
-
-        [A, lx, ly, tx, ty] = localBasis2Spherical(
-            Localx, Localy, lon_crop_extent, iCubeFace
-        )
-        xxl_1 = Global2Local(xx_1[0], xx_1[1], xx_1[2], iCubeFace)
-        xxl_2 = Global2Local(xx_2[0], xx_2[1], xx_2[2], iCubeFace)
-        xxl_3 = Global2Local(xx_3[0], xx_3[1], xx_3[2], iCubeFace)
-        vec_par_der_xy = computeParDer(
-            xxl_1, xxl_2, xxl_3, z_node_triangle, iCubeFace
-        )
-
-        left_contr = (
-            ginv
-            @ (
-                np.array(
-                    [
-                        d_z_lon_middle[iTri] * lx + d_z_lat_middle[iTri] * tx,
-                        d_z_lon_middle[iTri] * ly + d_z_lat_middle[iTri] * ty,
-                    ]
-                )
-            )
-            @ A
-        )
-        right_contr = ginv @ vec_par_der_xy @ A
-
-        eta_k = np.sqrt(
-            np.linalg.norm(left_contr - right_contr) ** 2
-            * measure_tri
-            * g_sqrt
-        )
-        eta_k_err += eta_k
-
+    for iTri in range(N_elements):
         candidate = (
-            tau * np.sqrt(measure_tri / N_elements / 0.5) / (eta_k + 1.0e-8)
+            tau
+            * np.sqrt(measure[iTri] / N_elements / 0.5)
+            / (eta[iTri] + 1.0e-8)
         )
 
         for iPoi in range(3):
@@ -504,7 +425,7 @@ def compute_size_field(
             index_c = np.ma.argmin(b)
             sf[i] = sf[index_c]
 
-    return [sf, eta_k_err]
+    return [sf, np.sum(eta)]
 
 
 def GetId(LatOrLonDEM, LatOrLonExtent, LatLon_dem_res):
